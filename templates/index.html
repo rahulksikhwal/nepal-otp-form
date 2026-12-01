@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="form-token" content="{{ csrf }}">
+  <title>Contact Details Form</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script defer src="{{ url_for('static', filename='form.js') }}"></script>
+</head>
+<body>
+  <main>
+    <h1>Contact details</h1>
+    <p class="intro">Verify your Nepal mobile number to submit and save a PDF copy.</p>
+    {% if demo %}
+      <p class="demo">Demo mode. Use sample details and code <strong>123456</strong>. No SMS is sent.</p>
+    {% endif %}
+
+    <form id="details">
+      <div class="field">
+        <label for="name">Full name</label>
+        <input id="name" name="name" autocomplete="name" maxlength="100" required>
+      </div>
+      <div class="field">
+        <label for="phone">Nepal mobile number</label>
+        <div class="action-row">
+          <input id="phone" name="phone" type="tel" autocomplete="tel" maxlength="24"
+                 placeholder="98XXXXXXXX" aria-describedby="phone-hint otp-status" required>
+          <button id="send-otp" type="button" class="secondary" disabled>Send OTP</button>
+        </div>
+        <small id="phone-hint">Enter 10 digits or use the +977 prefix.</small>
+      </div>
+      <div class="field" id="otp-field" hidden>
+        <label for="otp">Verification code</label>
+        <div class="action-row">
+          <input id="otp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
+                 placeholder="6-digit code" aria-describedby="otp-status">
+          <button id="verify-otp" type="button" class="secondary" disabled>Verify</button>
+        </div>
+      </div>
+      <p id="otp-status" class="status" role="status"></p>
+      <div class="field">
+        <label for="address">Address</label>
+        <textarea id="address" name="address" autocomplete="street-address" maxlength="300" rows="2" required></textarea>
+      </div>
+      <div class="field">
+        <label for="email">Email <span class="optional">(optional)</span></label>
+        <input id="email" name="email" type="email" autocomplete="email" maxlength="160">
+      </div>
+      <button type="submit" id="submit" disabled>Submit</button>
+      <p id="submit-status" class="status" role="status"></p>
+    </form>
+  </main>
+
+  <dialog id="pdf-dialog" aria-labelledby="pdf-title">
+    <h2 id="pdf-title">Your PDF is ready</h2>
+    <p>Save a copy of your submitted details to this device.</p>
+    <div class="dialog-actions">
+      <form method="dialog"><button class="secondary">Close</button></form>
+      <a id="download" class="button" download="form-submission.pdf">Save PDF</a>
+    </div>
+  </dialog>
+</body>
+</html>
