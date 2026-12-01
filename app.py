@@ -1,4 +1,228 @@
-return jsonify(error=message), status
+import hmac
+import os
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+
+import requests
+from flask import Flask, abort, jsonify, render_template, request, send_file, session
+from fpdf import FPDF
+
+BASE = Path(__file__).resolve().parent
+KUSHA = "https://kushasms.com"
+NEPAL_TIME = timezone(timedelta(hours=5, minutes=45))
+OTP_TTL = 300
+VERIFIED_TTL = 900
+RESEND_WAIT = 60
+DEMO_CODE = "123456"
+
+# Check and reserve the send budget and create the challenge atomically.
+RESERVE = """
+if redis.call('EXISTS', KEYS[2]) == 1 then return 'wait' end
+if tonumber(redis.call('GET', KEYS[3]) or '0') >= 3 then return 'limit' end
+if tonumber(redis.call('GET', KEYS[4]) or '0') >= 30 then return 'limit' end
+for i = 3, 4 do
+  if redis.call('INCR', KEYS[i]) == 1 then redis.call('EXPIRE', KEYS[i], 3600) end
+end
+redis.call('SET', KEYS[2], '1', 'EX', tonumber(ARGV[3]))
+redis.call('SET', KEYS[1], 'pending:' .. ARGV[1], 'EX', tonumber(ARGV[2]))
+redis.call('DEL', KEYS[5], KEYS[6])
+return 'ok'
+"""
+
+MARK_QUEUED = """
+if redis.call('GET', KEYS[1]) ~= 'pending:' .. ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+return 1
+"""
+
+VERIFY = """
+local current = redis.call('GET', KEYS[1])
+if not current then return 'expired' end
+if string.sub(current, 1, 8) == 'pending:' then return 'pending' end
+if current == ARGV[1] then
+  redis.call('DEL', KEYS[1], KEYS[2])
+  redis.call('SET', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[3]))
+  return 'ok'
+end
+if redis.call('INCR', KEYS[2]) == 1 then redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4])) end
+if tonumber(redis.call('GET', KEYS[2])) >= 5 then
+  redis.call('DEL', KEYS[1], KEYS[2])
+  return 'locked'
+end
+return 'wrong'
+"""
+
+CONSUME = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+"""
+
+
+def normalize_phone(value):
+    if not isinstance(value, str):
+        return None
+    local = re.sub(r"[ ()-]", "", value.strip())
+    if local.startswith("+977"):
+        local = local[4:]
+    elif len(local) == 13 and local.startswith("977"):
+        local = local[3:]
+    return local if re.fullmatch(r"9[0-9]{9}", local) else None
+
+
+class UpstreamError(RuntimeError):
+    def __init__(self, service, operation, reason, status=None):
+        super().__init__(reason)
+        self.service = service
+        self.operation = operation
+        self.reason = reason
+        self.status = status
+
+
+def request_json(service, operation, method, url, **kwargs):
+    try:
+        response = method(url, timeout=8, allow_redirects=False, **kwargs)
+    except requests.RequestException as exc:
+        raise UpstreamError(service, operation, type(exc).__name__) from None
+
+    if not 200 <= response.status_code < 300:
+        reason = "http-error"
+        if service == "Upstash":
+            # Inspect only known error categories. Never log upstream bodies or headers.
+            body = response.text.lower()
+            if "wrongpass" in body or response.status_code == 401:
+                reason = "invalid-token"
+            elif "noperm" in body or "readonly" in body or "read-only" in body:
+                reason = "insufficient-token-permissions"
+            elif "user_script" in body or "script" in body and response.status_code == 400:
+                reason = "redis-script-error"
+        raise UpstreamError(service, operation, reason, response.status_code)
+
+    try:
+        data = response.json()
+    except ValueError:
+        raise UpstreamError(service, operation, "invalid-json", response.status_code) from None
+    if not isinstance(data, dict):
+        raise UpstreamError(service, operation, "unexpected-json", response.status_code)
+    return data
+
+
+def redis_command(*command, operation="command"):
+    url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+    token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    if not url or not token:
+        raise UpstreamError("Upstash", operation, "missing-rest-url-or-token")
+    data = request_json(
+        "Upstash", operation, requests.post, url.rstrip("/"),
+        headers={"Authorization": f"Bearer {token}"},
+        json=list(command),
+    )
+    if "result" not in data:
+        raise UpstreamError("Upstash", operation, "missing-result", 200)
+    return data["result"]
+
+
+def redis_script(script, keys, *args):
+    operation = {
+        RESERVE: "reserve-otp",
+        MARK_QUEUED: "activate-otp",
+        VERIFY: "verify-otp",
+        CONSUME: "consume-verification",
+    }[script]
+    return redis_command("EVAL", script, len(keys), *keys, *args, operation=operation)
+
+
+def send_kusha_sms(phone, code, send_id):
+    headers = {"auth-token": os.environ["KUSHA_AUTH_TOKEN"].strip()}
+    balance = request_json(
+        "Kusha SMS", "check-credit", requests.get,
+        f"{KUSHA}/sms/v4/available-credit", headers=headers,
+    )
+    available = balance.get("available_credit")
+    if not isinstance(available, (int, float)):
+        reason = "invalid-token" if "auth token" in str(balance.get("message", "")).lower() else "missing-credit-balance"
+        raise UpstreamError("Kusha SMS", "check-credit", reason, 200)
+    if available < 1:
+        raise UpstreamError("Kusha SMS", "check-credit", "insufficient-api-credit", 200)
+
+    data = request_json(
+        "Kusha SMS", "queue-otp", requests.post, f"{KUSHA}/sms/v4/send-user",
+        headers={**headers, "Idempotency-Key": send_id},
+        json={"to": [phone], "text": [f"Your form verification code is {code}. It expires in 5 minutes."]},
+    )
+    return any(
+        item.get("status") == "queued" and normalize_phone(item.get("mobile")) == phone
+        for result in data.get("responses", [])
+        if result.get("error") is False
+        for item in result.get("data", {}).get("valid", [])
+    )
+
+
+def make_pdf(name, phone, address, email):
+    pdf = FPDF()
+    pdf.set_title("Form submission")
+    pdf.add_page()
+    pdf.add_font("Noto", fname=BASE / "fonts" / "NotoSans-Regular.ttf")
+    pdf.add_font("NotoDevanagari", fname=BASE / "fonts" / "NotoSansDevanagari-Regular.ttf")
+    pdf.set_font("Noto", size=20)
+    pdf.set_fallback_fonts(["NotoDevanagari"])
+    pdf.set_text_shaping(True)
+    pdf.cell(0, 13, "Form submission", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+    for label, value in (
+        ("Full name", name),
+        ("Verified mobile", f"+977 {phone}"),
+        ("Address", address),
+        ("Email", email or "—"),
+        ("Submitted on", datetime.now(NEPAL_TIME).strftime("%d %b %Y, %I:%M %p (Nepal time)")),
+    ):
+        pdf.set_font_size(10)
+        pdf.set_text_color(70, 85, 100)
+        pdf.cell(0, 6, label, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font_size(12)
+        pdf.set_text_color(20, 34, 50)
+        pdf.multi_cell(0, 7, value, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(3)
+    return BytesIO(pdf.output())
+
+
+def create_app(application=None):
+    app = Flask(__name__) if application is None else application
+    secret = os.getenv("APP_SECRET")
+    if not secret or len(secret) < 32:
+        raise RuntimeError("Set APP_SECRET to a random value with at least 32 characters.")
+    mode = os.getenv("APP_MODE", "demo")
+    if mode not in {"demo", "live"}:
+        raise RuntimeError("APP_MODE must be demo or live.")
+    demo = mode == "demo"
+    allowed = {
+        normalized for value in os.getenv("OTP_ALLOWED_NUMBERS", "").split(",")
+        if (normalized := normalize_phone(value)) is not None
+    }
+    if not demo and (not allowed or not os.getenv("KUSHA_AUTH_TOKEN")):
+        raise RuntimeError("Live mode requires KUSHA_AUTH_TOKEN and OTP_ALLOWED_NUMBERS.")
+    app.config.update(
+        SECRET_KEY=secret,
+        SESSION_COOKIE_SECURE=os.getenv("LOCAL_HTTP") != "1",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        MAX_CONTENT_LENGTH=16_384,
+    )
+
+    def digest(value):
+        return hmac.digest(secret.encode(), value.encode(), "sha256").hex()
+
+    def keys_for(phone):
+        scope = "form:demo:" if demo else "form:live:"
+        identity = digest(f"phone:{phone}")
+        browser = session["browser"]
+        challenge = f"{scope}{identity}:{browser}"
+        return challenge + ":otp", challenge + ":attempts", challenge + ":verified", scope + identity, scope
+
+    def fail(message, status=400):
+        return jsonify(error=message), status
 
     @app.before_request
     def check_form_request():
@@ -125,3 +349,9 @@ return jsonify(error=message), status
     @app.errorhandler(403)
     def forbidden(_error):
         return fail("Refresh the form and try again.", 403)
+
+    return app
+
+
+app = Flask(__name__)
+create_app(app)
